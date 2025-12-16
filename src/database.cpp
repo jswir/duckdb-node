@@ -60,8 +60,12 @@ struct OpenTask : public Task {
 
 		} catch (const duckdb::Exception &ex) {
 			error = duckdb::ErrorData(ex);
-		} catch (std::exception &ex) {
+		} catch (const std::exception &ex) {
 			error = duckdb::ErrorData(ex);
+		} catch (...) {
+			// Catch-all for any other exception types
+			error = duckdb::ErrorData(duckdb::ExceptionType::INTERNAL,
+			                          "Unknown error during database initialization (possible crash in native extension)");
 		}
 	}
 
@@ -134,13 +138,35 @@ void Database::Schedule(Napi::Env env, duckdb::unique_ptr<Task> task) {
 
 static void TaskExecuteCallback(napi_env e, void *data) {
 	auto holder = (TaskHolder *)data;
-	holder->task->DoWork();
+	try {
+		holder->task->DoWork();
+	} catch (const std::exception &ex) {
+		// Catch any exceptions that escaped the task's own error handling
+		holder->async_error = std::string("Unexpected error during async operation: ") + ex.what();
+	} catch (...) {
+		// Catch-all for any other exception types (including some Windows SEH exceptions)
+		holder->async_error = "Unknown error during async operation (possible crash in native code)";
+	}
 }
 
 static void TaskCompleteCallback(napi_env e, napi_status status, void *data) {
 	duckdb::unique_ptr<TaskHolder> holder((TaskHolder *)data);
 	holder->db->TaskComplete(e);
-	holder->task->DoCallback();
+	// Check if there was an unhandled error in the worker thread
+	if (!holder->async_error.empty()) {
+		// Report the error through the task's callback mechanism
+		Napi::Env env(e);
+		Napi::HandleScope scope(env);
+		auto &callback = holder->task->callback;
+		if (!callback.IsEmpty() && !callback.Value().IsUndefined()) {
+			callback.Value().MakeCallback(holder->db->Value(), {Utils::CreateError(env, holder->async_error)});
+		} else {
+			// No callback available, throw as unhandled exception
+			Napi::Error::New(env, holder->async_error).ThrowAsJavaScriptException();
+		}
+	} else {
+		holder->task->DoCallback();
+	}
 	napi_delete_async_work(e, holder->request);
 }
 

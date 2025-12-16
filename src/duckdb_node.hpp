@@ -218,6 +218,7 @@ struct TaskHolder {
 	duckdb::unique_ptr<Task> task;
 	napi_async_work request;
 	Database *db;
+	std::string async_error; // Store errors from worker thread that bypassed task error handling
 };
 
 class Utils {
